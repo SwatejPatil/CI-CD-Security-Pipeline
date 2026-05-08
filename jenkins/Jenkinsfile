@@ -1,0 +1,114 @@
+pipeline {
+    agent any
+
+    environment {
+        TRIVY_VERSION    = '0.50.0'
+        REPORT_DIR       = 'security-reports'
+        ALERT_WEBHOOK    = credentials('SLACK_WEBHOOK')
+        AWS_REGION       = 'us-east-1'
+    }
+
+    options {
+        timestamps()
+        ansiColor('xterm')
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh 'mkdir -p ${REPORT_DIR}'
+            }
+        }
+
+        stage('Dependency Audit') {
+            steps {
+                sh '''
+                    pip install pip-audit 2>/dev/null || true
+                    pip-audit --output json > ${REPORT_DIR}/pip-audit.json || true
+                    python3 scripts/parse_findings.py ${REPORT_DIR}/pip-audit.json dependency
+                '''
+            }
+        }
+
+        stage('SAST - Bandit') {
+            steps {
+                sh '''
+                    pip install bandit 2>/dev/null || true
+                    bandit -r src/ -f json -o ${REPORT_DIR}/bandit.json || true
+                    python3 scripts/parse_findings.py ${REPORT_DIR}/bandit.json sast
+                '''
+            }
+        }
+
+        stage('Container Scan - Trivy') {
+            steps {
+                sh '''
+                    # Install Trivy if not present
+                    if ! command -v trivy &>/dev/null; then
+                        curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+                    fi
+                    trivy fs --exit-code 0 --severity HIGH,CRITICAL \
+                        --format json --output ${REPORT_DIR}/trivy-fs.json .
+                    python3 scripts/parse_findings.py ${REPORT_DIR}/trivy-fs.json container
+                '''
+            }
+        }
+
+        stage('IaC Policy Check - Conftest') {
+            steps {
+                sh '''
+                    if ! command -v conftest &>/dev/null; then
+                        curl -L https://github.com/open-policy-agent/conftest/releases/download/v0.46.0/conftest_0.46.0_Linux_x86_64.tar.gz | tar xz -C /usr/local/bin
+                    fi
+                    conftest test terraform/ --policy policies/ --output json > ${REPORT_DIR}/conftest.json || true
+                    python3 scripts/parse_findings.py ${REPORT_DIR}/conftest.json iac
+                '''
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                dir('terraform') {
+                    sh '''
+                        terraform init -backend=false
+                        terraform validate
+                    '''
+                }
+            }
+        }
+
+        stage('SBOM Generation') {
+            steps {
+                sh '''
+                    if ! command -v syft &>/dev/null; then
+                        curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+                    fi
+                    syft . -o cyclonedx-json > ${REPORT_DIR}/sbom.json
+                    echo "[SBOM] Generated at ${REPORT_DIR}/sbom.json"
+                '''
+            }
+        }
+
+        stage('Alert on Critical Findings') {
+            steps {
+                sh 'python3 scripts/alert.py ${REPORT_DIR} ${ALERT_WEBHOOK}'
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'security-reports/**', allowEmptyArchive: true
+            publishHTML(target: [
+                reportDir: 'security-reports',
+                reportFiles: 'summary.html',
+                reportName: 'Security Scan Summary'
+            ])
+        }
+        failure {
+            sh 'python3 scripts/alert.py ${REPORT_DIR} ${ALERT_WEBHOOK} --force'
+        }
+    }
+}
